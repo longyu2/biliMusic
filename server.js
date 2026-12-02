@@ -18,6 +18,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { Readable } = require('stream');
 const { AsyncLocalStorage } = require('async_hooks');
+const { spawn } = require('child_process');
 
 /* ------------------------------------------------------------------ */
 /* 运行形态探测：源码运行 vs 打包成单文件 exe（Node SEA）                 */
@@ -1034,6 +1035,8 @@ async function proxyAudio(req, res, bvid, cid) {
         fs.renameSync(tmp, audioCacheFile(bvid));
         audioCache.delete(bvid);
         pruneAudioCache();
+        // 前端正等着这首歌的响度：音频刚落盘，顺手量掉
+        if (loudWanted.delete(bvid)) wantLoud(bvid);
       } catch {}
     });
     nodeStream.pipe(cacheStream);
@@ -1041,6 +1044,166 @@ async function proxyAudio(req, res, bvid, cid) {
   } else {
     nodeStream.pipe(res);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* LUFS 响度（设置里的「LUFS 平衡」）                                     */
+/*                                                                      */
+/* 用 ffmpeg 的 ebur128 滤镜量「综合响度」（integrated loudness，单位 LUFS）， */
+/* 就是广播/流媒体那套 ITU-R BS.1770 标准，和人耳感觉的「吵不吵」对得上。    */
+/* 量一首 5 分钟的歌约 2~3 秒，结果按 bvid 落盘（data/common/loud/），        */
+/* 以后直接读，永远不会再量第二遍。                                        */
+/*                                                                      */
+/* 为什么只在服务端量、还要等音频落了盘才量：                                */
+/*   量的是 /api/audio 缓存下来的那份文件（和真正播放的完全同一份数据），      */
+/*   没缓存就先去下几 MB 音频只为测个数不值当——等它自然播过一次就有了。       */
+/* ------------------------------------------------------------------ */
+
+const LOUD_DIR = path.join(COMMON_DIR, 'loud');
+const LOUD_TARGET = -12; // 目标综合响度（LUFS）。-14 是流媒体通用值，这里略高一点，避免「开了之后整体变小声」
+const LOUD_WORKERS = 2; // 同时跑几个 ffmpeg（ebur128 是单线程，2 个够用又不抢 CPU）
+
+const loudMem = new Map(); // bvid -> { lufs, lra, peak, size, ts }
+const loudPending = new Set(); // 已排队/正在量的，防重复
+const loudWanted = new Set(); // 前端问过、但音频还没落盘的
+const loudQueue = [];
+let loudActive = 0;
+let loudBroken = false; // 机器上没有 ffmpeg：直接放弃，别每次重试
+
+function loudFile(bvid) {
+  return path.join(LOUD_DIR, `${bvid}.json`);
+}
+
+/** 读缓存。size 用来判断「音频文件换过了」，换了就作废重量 */
+function readLoud(bvid, size) {
+  const mem = loudMem.get(bvid);
+  if (mem && (!size || !mem.size || mem.size === size)) return mem;
+  try {
+    const j = JSON.parse(fs.readFileSync(loudFile(bvid), 'utf8'));
+    const ok = j && (typeof j.lufs === 'number' || j.lufs === null);
+    if (ok && (!size || !j.size || j.size === size)) {
+      loudMem.set(bvid, j);
+      return j;
+    }
+  } catch {
+    /* 没测过 */
+  }
+  return null;
+}
+
+function writeLoud(bvid, data) {
+  try {
+    fs.mkdirSync(LOUD_DIR, { recursive: true });
+    const file = loudFile(bvid);
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data), 'utf8');
+    fs.renameSync(tmp, file);
+  } catch {
+    /* 写不进去不影响这次返回 */
+  }
+}
+
+/** 跑一次 ffmpeg ebur128，返回 { lufs, lra, peak, size }；解析不出来返回 lufs:null */
+function measureLoudness(bvid) {
+  return new Promise((resolve) => {
+    const file = audioCacheFile(bvid);
+    let st;
+    try {
+      st = fs.statSync(file);
+    } catch {
+      return resolve(null);
+    }
+    if (!st.size) return resolve(null);
+
+    let child;
+    try {
+      child = spawn(
+        'ffmpeg',
+        ['-hide_banner', '-nostats', '-nostdin', '-i', file,
+         '-af', 'ebur128=peak=true:framelog=quiet', '-f', 'null', '-'],
+        { stdio: ['ignore', 'ignore', 'pipe'] }
+      );
+    } catch {
+      loudBroken = true;
+      return resolve(null);
+    }
+
+    let err = '';
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(v);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      finish(null);
+    }, 90000);
+
+    child.stderr.on('data', (b) => {
+      if (err.length < 256 * 1024) err += b.toString(); // 别让异常输出吃内存
+    });
+    child.on('error', (e) => {
+      if (e && e.code === 'ENOENT') loudBroken = true;
+      finish(null);
+    });
+    child.on('close', () => {
+      const i = /Integrated loudness:[\s\S]*?I:\s+(-?\d+(?:\.\d+)?)\s+LUFS/.exec(err);
+      if (!i) return finish({ lufs: null, lra: null, peak: null, size: st.size, ts: Date.now() });
+      const lra = /LRA:\s+(-?\d+(?:\.\d+)?)\s+LU/.exec(err);
+      const pk = /Peak:\s+(-?\d+(?:\.\d+)?)\s+dBFS/.exec(err);
+      finish({
+        lufs: Number(i[1]),
+        lra: lra ? Number(lra[1]) : null,
+        peak: pk ? Number(pk[1]) : null,
+        size: st.size,
+        ts: Date.now(),
+      });
+    });
+  });
+}
+
+function pumpLoud() {
+  while (loudActive < LOUD_WORKERS && loudQueue.length) {
+    const bvid = loudQueue.shift();
+    loudActive++;
+    measureLoudness(bvid)
+      .then((rec) => {
+        if (rec) {
+          writeLoud(bvid, rec);
+          loudMem.set(bvid, rec);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        loudActive--;
+        loudPending.delete(bvid);
+        pumpLoud();
+      });
+  }
+}
+
+/** 请服务端去量一首（已经量过 / 正在量 / 没 ffmpeg 都直接返回） */
+function wantLoud(bvid) {
+  if (loudBroken) return;
+  if (loudPending.has(bvid)) return;
+  if (readLoud(bvid)) return;
+
+  let st = null;
+  try {
+    st = fs.statSync(audioCacheFile(bvid));
+  } catch {
+    st = null;
+  }
+  if (!st || !st.size) {
+    // 音频还没落盘：记一笔，等缓存写完自动开量
+    if (loudWanted.size < 4000) loudWanted.add(bvid);
+    return;
+  }
+  loudPending.add(bvid);
+  loudQueue.push(bvid);
+  pumpLoud();
 }
 
 /* ------------------------------------------------------------------ */
@@ -2330,6 +2493,29 @@ async function route(req, res, url) {
         }
       }
       return sendJson(res, 200, { ok: true, map });
+    }
+
+    if (pathname === '/api/loudness') {
+      // 这些视频的综合响度（LUFS）。量一首要 2~3 秒，所以是「有就回、没有就排队」，
+      // 前端隔一会儿再来问一次，绝不让请求挂在这儿等 ffmpeg。
+      const bvids = (searchParams.get('bvids') || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => /^BV[0-9A-Za-z]{8,12}$/.test(s))
+        .slice(0, 12);
+      if (!bvids.length) return sendJson(res, 400, { ok: false, error: 'bvids 不能为空' });
+
+      const map = {};
+      for (const bvid of bvids) {
+        const hit = readLoud(bvid);
+        if (hit) {
+          map[bvid] = { ready: true, lufs: hit.lufs, lra: hit.lra, peak: hit.peak };
+        } else {
+          wantLoud(bvid);
+          map[bvid] = { ready: false };
+        }
+      }
+      return sendJson(res, 200, { ok: true, target: LOUD_TARGET, broken: loudBroken, map });
     }
 
     /* ---- 多账号 ---- */

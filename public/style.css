@@ -2623,6 +2623,13 @@ html[data-theme="light"] .set-menu {
 
 .set-row + .set-row { border-top: 1px solid var(--line); }
 
+/* 选项多到放不下时：文字在上、开关铺满一行 */
+.set-row.col {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
 .set-text {
   flex: 1;
   min-width: 0;
@@ -2666,6 +2673,15 @@ html[data-theme="light"] .set-menu {
 .seg button.on {
   background: var(--pink);
   color: #fff;
+}
+
+/* 五档铺满整行 */
+.seg-wide { width: 100%; }
+
+.seg-wide button {
+  flex: 1;
+  padding: 0 4px;
+  min-width: 0;
 }
 
 /* 放大视图里的码率小标签 */

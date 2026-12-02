@@ -499,7 +499,9 @@ function renderCurrent() {
   else renderTracks();
   // 自动给当前列表的所有曲目获取音质（含已缓存的，服务端秒回）
   brSeen.clear();
-  queueBitrates(state.view.map((ti) => state.tracks[ti]).filter(Boolean));
+  const shown = state.view.map((ti) => state.tracks[ti]).filter(Boolean);
+  queueBitrates(shown);
+  queueLoudness(shown); // 开着响度平衡时，顺手把这批歌的 LUFS 也预热出来
 }
 
 /* ---------------- 音质 / 码率（自动获取全部，含已缓存） ---------------- */
@@ -634,7 +636,208 @@ function bvRateApplied(t, b) {
   if (cur && cur.bvid === t.bvid) refreshNowPlayingMeta();
 }
 
+/* ---------------- LUFS 响度平衡 ---------------- */
+
+/**
+ * 每首歌的综合响度（LUFS）由服务端用 ffmpeg 量好，这里只负责「怎么用」。
+ *
+ * 增益挂在 Web Audio 链上：audio → GainNode → AnalyserNode → 扬声器。
+ * 它和音量条（audio.volume）是两次独立的乘法，所以：
+ *   · 用户设的音量一点不受影响，改音量条也不会把平衡结果冲掉；
+ *   · 这个增益不显示在任何界面上（设置里只说「开/关 + 强度」）。
+ * 视频模式同理——视频是静音的，声音本来就走这条路，不用额外处理。
+ */
+const LS_LUFS = 'bfp.lufs'; // 'off' | 'light' | 'normal' | 'strong' | 'max'
+const LUFS_TARGET = -12; // 目标综合响度，和服务端 LOUD_TARGET 一致
+
+// strength = 纠正几成（1 = 完全拉到目标响度）；cap = 单首最多动多少 dB
+const LUFS_LEVELS = {
+  light: { strength: 0.35, cap: 4 },
+  normal: { strength: 0.6, cap: 8 },
+  strong: { strength: 0.8, cap: 11 },
+  max: { strength: 1, cap: 14 },
+};
+const LUFS_ORDER = ['off', 'light', 'normal', 'strong', 'max'];
+
+function prefLufs() {
+  try {
+    const v = localStorage.getItem(LS_LUFS);
+    return LUFS_ORDER.includes(v) ? v : 'off';
+  } catch {
+    return 'off';
+  }
+}
+
+const loudKnown = new Map(); // bvid -> { lufs, peak }
+const loudSeen = new Set(); // 这一轮已经问过，防重复入队
+const loudAsking = new Set(); // 正在轮询的那首
+const loudQueue = [];
+let loudRunning = false;
+let loudGain = null; // GainNode，在 initViz() 里挂上
+
+/**
+ * 该给这首歌加多少 dB。
+ * 先按档位强度算，再让「峰值余量」兜底：抬音量绝不允许把真峰值顶穿（留 0.8dB），
+ * 最后才用档位的 cap 夹住。压音量（负 dB）不受峰值限制。
+ */
+function loudGainDb(rec, levelKey) {
+  const lv = LUFS_LEVELS[levelKey];
+  if (!lv || !rec || typeof rec.lufs !== 'number') return 0;
+  let db = (LUFS_TARGET - rec.lufs) * lv.strength;
+  if (db > 0) {
+    const room = -0.8 - (typeof rec.peak === 'number' ? rec.peak : 0);
+    db = Math.min(db, Math.max(0, room));
+  }
+  return Math.max(-lv.cap, Math.min(lv.cap, db));
+}
+
+/** 把 dB 写进 GainNode。smooth=true 用 0.2s 的指数逼近，切档位时不会有咔哒声 */
+function setLoudGain(db, smooth) {
+  // 没有增益要加、节点也还没建：连 AudioContext 都不用创建（保持老行为）
+  if (!loudGain && db === 0) return;
+  if (!loudGain) initViz();
+  if (!loudGain || !audioCtx) return;
+  const v = Math.pow(10, db / 20);
+  const t = audioCtx.currentTime;
+  try {
+    loudGain.gain.cancelScheduledValues(t);
+    loudGain.gain.setValueAtTime(loudGain.gain.value, t);
+    if (smooth) loudGain.gain.setTargetAtTime(v, t, 0.2);
+    else loudGain.gain.setValueAtTime(v, t);
+  } catch {
+    loudGain.gain.value = v;
+  }
+}
+
+/** 切歌 / 改档位 / 量到新数值时统一走这里 */
+function applyLoudness(t, smooth = true) {
+  const level = prefLufs();
+  if (level === 'off') {
+    setLoudGain(0, smooth);
+    return;
+  }
+  const rec = t ? loudKnown.get(t.bvid) : null;
+  if (!rec || typeof rec.lufs !== 'number') {
+    setLoudGain(0, smooth); // 还没量出来：先按原音量播，量到了再平滑靠过去
+    if (t && t.bvid) requestLoud(t.bvid);
+    return;
+  }
+  setLoudGain(loudGainDb(rec, level), smooth);
+}
+
+/** 单曲问响度：没量好就隔一会儿再问（音频刚缓存完的那几秒就靠它兜住） */
+function requestLoud(bvid, tries = 10) {
+  if (!bvid || loudKnown.has(bvid) || loudAsking.has(bvid)) return;
+  loudAsking.add(bvid);
+  const run = async (n) => {
+    let pending = false;
+    try {
+      const j = await api(`/api/loudness?bvids=${encodeURIComponent(bvid)}`);
+      const r = j && j.ok && j.map && j.map[bvid];
+      if (r && r.ready) {
+        loudKnown.set(bvid, { lufs: r.lufs, peak: r.peak });
+        const cur = currentTrack();
+        if (cur && cur.bvid === bvid) applyLoudness(cur, true);
+        return;
+      }
+      pending = !(j && j.broken); // 服务端没有 ffmpeg 就别再问了
+    } catch {
+      pending = true;
+    }
+    if (pending && n > 1) setTimeout(() => run(n - 1), 1400);
+    else loudAsking.delete(bvid);
+  };
+  run(tries).finally(() => {
+    if (loudKnown.has(bvid)) loudAsking.delete(bvid);
+  });
+}
+
+/** 列表 / 播放列表渲染后批量预热（只在开着平衡时才问，不白烧服务端 CPU） */
+function queueLoudness(tracks) {
+  if (prefLufs() === 'off') return;
+  let added = false;
+  for (const t of tracks) {
+    if (!t || !t.bvid) continue;
+    if (loudKnown.has(t.bvid) || loudSeen.has(t.bvid)) continue;
+    loudSeen.add(t.bvid);
+    loudQueue.push(t.bvid);
+    added = true;
+  }
+  if (added) pumpLoudness();
+}
+
+/** 问一批，把「量好了的」记下来，返回还没好的那些 */
+async function askLoud(bvids) {
+  if (!bvids.length) return { pending: [], broken: false };
+  let j = null;
+  try {
+    j = await api(`/api/loudness?bvids=${encodeURIComponent(bvids.join(','))}`);
+  } catch {
+    /* 网络抖一下，下次再问 */
+  }
+  const m = (j && j.ok && j.map) || {};
+  const broken = !!(j && j.broken);
+  const pending = [];
+  for (const bvid of bvids) {
+    const r = m[bvid];
+    if (r && r.ready) loudKnown.set(bvid, { lufs: r.lufs, peak: r.peak });
+    else if (!broken) pending.push(bvid);
+  }
+  return { pending, broken };
+}
+
+/** 批量预热：一批 12 首，最后给没量好的那批再问一轮（服务端量一首要 2~3 秒） */
+async function pumpLoudness() {
+  if (loudRunning) return;
+  loudRunning = true;
+  try {
+    let pending = [];
+    let batches = 0;
+    while (loudQueue.length && batches < 8) {
+      batches++;
+      const batch = loudQueue.splice(0, 12);
+      const r = await askLoud(batch);
+      if (r.broken) {
+        pending = [];
+        break;
+      }
+      pending.push(...r.pending);
+      if (loudQueue.length) await new Promise((res) => setTimeout(res, 200));
+    }
+    if (pending.length) {
+      await new Promise((res) => setTimeout(res, 2500));
+      await askLoud(pending.slice(0, 12));
+    }
+  } finally {
+    loudRunning = false;
+    // 还是没量到的（多半是音频还没缓存）放出来，下次渲染/切歌再问
+    for (const b of loudQueue.splice(0)) loudSeen.delete(b);
+  }
+}
+
+/**
+ * 调试用：控制台里 `__loud()` 能看到当前这首量到多少 LUFS、实际加了多少 dB。
+ * 界面上不显示这些数字（用户只要「开/关 + 档位」），但排障时很需要。
+ */
+window.__loud = () => {
+  const t = currentTrack();
+  const rec = t ? loudKnown.get(t.bvid) : null;
+  const level = prefLufs();
+  return {
+    level,
+    bvid: t && t.bvid,
+    lufs: rec ? rec.lufs : null,
+    peak: rec ? rec.peak : null,
+    db: rec ? Math.round(loudGainDb(rec, level) * 10) / 10 : 0,
+    gain: loudGain ? Math.round(loudGain.gain.value * 1000) / 1000 : null,
+    ctx: audioCtx ? audioCtx.state : null,
+    volume: audio.volume,
+    known: loudKnown.size,
+  };
+};
+
 /* ---------------- 卡片视图（分页） ---------------- */
+
 const CARD_PAGE_SIZE = 24;
 
 function cardPageCount() {
@@ -1884,6 +2087,7 @@ function playQueuedTrack(t) {
   histBegin(t, 0);
 
   audio.src = `/api/audio?bvid=${encodeURIComponent(t.bvid)}`;
+  applyLoudness(t, false);
   audio.play().catch((e) => {
     if (e && e.name === 'AbortError') return;
     histSession = null;
@@ -2018,8 +2222,9 @@ function renderQueuePanel() {
     list.appendChild(row);
   });
 
-  // 队列里的每首也都要有码率
+  // 队列里的每首也都要有码率 / 响度
   queueBitrates(state.queue);
+  queueLoudness(state.queue);
 }
 
 function toggleQueuePanel() {
@@ -2173,6 +2378,8 @@ function playAt(trackIndex) {
   histBegin(t, pendingSeek);
 
   audio.src = `/api/audio?bvid=${encodeURIComponent(t.bvid)}`;
+  // 新的一首还没出声，增益直接到位（不认识的先按 0dB，量到再平滑靠过去）
+  applyLoudness(t, false);
   audio.play().catch((e) => {
     // 快速切歌 / 马上暂停会让 play() 的 promise 被打断（AbortError），
     // 播放其实已经起来了，这不是失败，别弹提示也别动会话
@@ -2704,6 +2911,8 @@ function syncSettingsUI() {
   document.querySelectorAll('#segView button').forEach((b) => b.classList.toggle('on', b.dataset.val === v));
   const c = prefNpComments() ? '1' : '0';
   document.querySelectorAll('#segCmt button').forEach((b) => b.classList.toggle('on', b.dataset.val === c));
+  const l = prefLufs();
+  document.querySelectorAll('#segLufs button').forEach((b) => b.classList.toggle('on', b.dataset.val === l));
 }
 
 function setPref(key, val) {
@@ -2747,6 +2956,18 @@ document.querySelectorAll('#segView button').forEach((b) => {
 });
 document.querySelectorAll('#segCmt button').forEach((b) => {
   b.addEventListener('click', () => setPref(LS_NPCMT, b.dataset.val));
+});
+document.querySelectorAll('#segLufs button').forEach((b) => {
+  b.addEventListener('click', () => {
+    setPref(LS_LUFS, b.dataset.val);
+    // 立刻按新档位重算当前这首（0.2s 平滑过渡，不会咔一下）
+    applyLoudness(currentTrack(), true);
+    // 刚打开时，把眼前这些歌的响度一次性预热出来
+    if (prefLufs() !== 'off') {
+      queueLoudness(state.view.map((ti) => state.tracks[ti]).filter(Boolean));
+      queueLoudness(state.queue);
+    }
+  });
 });
 
 document.addEventListener('mousedown', (e) => {
@@ -3081,15 +3302,32 @@ function initViz() {
     analyser = audioCtx.createAnalyser();
     analyser.fftSize = 256;
     analyser.smoothingTimeConstant = 0.82;
-    src.connect(analyser);
+    // 响度平衡的增益节点：夹在音源和分析器之间，和音量条互不干扰
+    loudGain = audioCtx.createGain();
+    loudGain.gain.value = 1;
+    src.connect(loudGain);
+    loudGain.connect(analyser);
     analyser.connect(audioCtx.destination);
     vizData = new Uint8Array(analyser.frequencyBinCount);
     vizLevels = new Float32Array(VIZ_BARS);
+    // 有些浏览器建上下文时是 suspended（没在用户手势里），一播就唤醒它，
+    // 否则接了 MediaElementSource 之后会一声不吭
+    audio.addEventListener('play', () => {
+      if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+    });
+    document.addEventListener(
+      'pointerdown',
+      () => {
+        if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      },
+      { passive: true }
+    );
     if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
   } catch {
     // 受限环境（某些 WebView）不支持，降级为无频谱，不影响播放
     audioCtx = null;
     analyser = null;
+    loudGain = null;
   }
 }
 
@@ -4220,6 +4458,7 @@ function restoreLast() {
     pendingSeek = pos > 5 ? pos : 0;
     restoring = true;
     audio.src = `/api/audio?bvid=${encodeURIComponent(t.bvid)}`;
+    applyLoudness(t, false); // 恢复上次那首：先按它自己的响度把增益摆好
     updateProgressUI(pos, t.duration);
 
     // 乱序模式下先把这一轮排好，并把这首钉在队首当作当前位置：
