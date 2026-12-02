@@ -658,6 +658,7 @@ const LUFS_LEVELS = {
   max: { strength: 1, cap: 14 },
 };
 const LUFS_ORDER = ['off', 'light', 'normal', 'strong', 'max'];
+const LUFS_NAME = { off: '关', light: '轻微', normal: '标准', strong: '强', max: '极致' };
 
 function prefLufs() {
   try {
@@ -669,6 +670,7 @@ function prefLufs() {
 }
 
 const loudKnown = new Map(); // bvid -> { lufs, peak }
+const loudFail = new Set(); // 轮询到底也没量到的（音频还没缓存下来），界面上显示「—」
 const loudSeen = new Set(); // 这一轮已经问过，防重复入队
 const loudAsking = new Set(); // 正在轮询的那首
 const loudQueue = [];
@@ -709,8 +711,48 @@ function setLoudGain(db, smooth) {
   }
 }
 
+/**
+ * 底栏第三行：`LUFS 源 → 平衡后`。
+ * 「当前」= 源响度 + 实际加的 dB（增益是线性的，加多少 dB 响度就涨多少），
+ * 所以峰值受限没抬够时这里会诚实地显示没到 -12，而不是假装到目标了。
+ */
+function refreshLufsUI() {
+  const el = $('#npLufs');
+  if (!el) return;
+  const level = prefLufs();
+  const t = currentTrack();
+  const rec = t && t.bvid ? loudKnown.get(t.bvid) : null;
+
+  if (level === 'off') {
+    el.textContent = 'LUFS 关';
+    el.className = 'np-lufs';
+    el.title = '响度平衡没开：设置（顶栏滑杆图标）→ LUFS 平衡';
+    return;
+  }
+  if (!rec || typeof rec.lufs !== 'number') {
+    const failed = !!(t && t.bvid && loudFail.has(t.bvid));
+    el.textContent = t ? (failed ? 'LUFS —' : 'LUFS 测量中…') : 'LUFS 开';
+    el.className = 'np-lufs on dim';
+    el.title = !t
+      ? '响度平衡已开，播一首歌就会显示源响度和平衡后的响度'
+      : failed
+      ? '这首歌的音频还没缓存下来，量不到响度；完整播一遍之后就有了'
+      : '正在量这首歌的响度，量好会自动显示';
+    return;
+  }
+
+  const db = loudGainDb(rec, level);
+  const now = rec.lufs + db;
+  el.textContent = `LUFS ${rec.lufs.toFixed(1)} → ${now.toFixed(1)}`;
+  el.className = 'np-lufs on' + (Math.abs(db) < 0.05 ? ' dim' : '');
+  el.title =
+    `源 ${rec.lufs.toFixed(1)} LUFS → 平衡后 ${now.toFixed(1)} LUFS` +
+    `（${db > 0 ? '+' : ''}${db.toFixed(1)} dB · ${LUFS_NAME[level] || ''}档）`;
+}
+
 /** 切歌 / 改档位 / 量到新数值时统一走这里 */
 function applyLoudness(t, smooth = true) {
+  refreshLufsUI();
   const level = prefLufs();
   if (level === 'off') {
     setLoudGain(0, smooth);
@@ -736,6 +778,7 @@ function requestLoud(bvid, tries = 10) {
       const r = j && j.ok && j.map && j.map[bvid];
       if (r && r.ready) {
         loudKnown.set(bvid, { lufs: r.lufs, peak: r.peak });
+        loudFail.delete(bvid);
         const cur = currentTrack();
         if (cur && cur.bvid === bvid) applyLoudness(cur, true);
         return;
@@ -744,8 +787,17 @@ function requestLoud(bvid, tries = 10) {
     } catch {
       pending = true;
     }
-    if (pending && n > 1) setTimeout(() => run(n - 1), 1400);
-    else loudAsking.delete(bvid);
+    if (pending && n > 1) {
+      setTimeout(() => run(n - 1), 1400);
+      return;
+    }
+    loudAsking.delete(bvid);
+    if (pending) {
+      // 问到底也没有（多半是音频还没缓存完）：别再空转，界面上标成「—」
+      loudFail.add(bvid);
+      const cur = currentTrack();
+      if (cur && cur.bvid === bvid) refreshLufsUI();
+    }
   };
   run(tries).finally(() => {
     if (loudKnown.has(bvid)) loudAsking.delete(bvid);
@@ -778,11 +830,20 @@ async function askLoud(bvids) {
   const m = (j && j.ok && j.map) || {};
   const broken = !!(j && j.broken);
   const pending = [];
+  const cur = currentTrack();
+  let curHit = false;
   for (const bvid of bvids) {
     const r = m[bvid];
-    if (r && r.ready) loudKnown.set(bvid, { lufs: r.lufs, peak: r.peak });
-    else if (!broken) pending.push(bvid);
+    if (r && r.ready) {
+      loudKnown.set(bvid, { lufs: r.lufs, peak: r.peak });
+      loudFail.delete(bvid);
+      if (cur && cur.bvid === bvid) curHit = true;
+    } else if (!broken) {
+      pending.push(bvid);
+    }
   }
+  // 刚好量到的是正在播的那首：把增益和底栏那行数字一起更新掉
+  if (curHit) applyLoudness(cur, true);
   return { pending, broken };
 }
 
@@ -2982,6 +3043,7 @@ document.addEventListener('keydown', (e) => {
 window.addEventListener('resize', hideSettings);
 
 syncSettingsUI();
+refreshLufsUI(); // 底栏那行「LUFS 关 / 开」按上次的选择先摆好
 
 // 列表 / 卡片视图切换
 if ($('#viewBtn')) {

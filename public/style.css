@@ -1495,6 +1495,23 @@ html[data-theme="light"] .search-pager {
   text-overflow: ellipsis;
 }
 
+/* 底栏第三行：源 LUFS → 平衡后 LUFS（关着时是灰的「LUFS 关」） */
+.np-lufs {
+  margin-top: 1px;
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  letter-spacing: 0.01em;
+}
+
+.np-lufs.on { color: var(--pink); }
+
+.np-lufs.on.dim { color: var(--text-faint); }
+
 .transport {
   display: flex;
   align-items: center;
